@@ -1,3 +1,4 @@
+from fastapi.responses import StreamingResponse, JSONResponse, RedirectResponse
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, Depends
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -130,23 +131,32 @@ async def track_info(video_id: str):
 @app.get("/stream/{video_id}")
 async def stream(video_id: str):
     def _u():
-        with yt_dlp.YoutubeDL(YDL_BASE) as ydl:
-            info = ydl.extract_info(f"https://youtube.com/watch?v={video_id}", download=False)
-            audio = [f for f in info.get("formats",[]) if f.get("acodec")!="none" and f.get("url")]
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "format": "worstaudio/bestaudio",
+            "noplaylist": True,
+            "socket_timeout": 15,
+            "extractor_retries": 1,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(
+                f"https://youtube.com/watch?v={video_id}", download=False
+            )
+            audio = [f for f in info.get("formats", [])
+                     if f.get("acodec") != "none" and f.get("url")]
             if audio:
                 best = max(audio, key=lambda x: x.get("abr") or 0)
-                return best["url"], best.get("ext","webm")
-            return info["url"], "webm"
+                return best["url"]
+            return info["url"]
     loop = asyncio.get_event_loop()
-    try: stream_url, ext = await loop.run_in_executor(None,_u)
-    except Exception as e: raise HTTPException(404, str(e))
-    async def gen():
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as c:
-            async with c.stream("GET", stream_url) as r:
-                async for chunk in r.aiter_bytes(65536): yield chunk
-    return StreamingResponse(gen(),
-        media_type="audio/webm" if ext=="webm" else "audio/mpeg",
-        headers={"Accept-Ranges":"bytes"})
+    try:
+        url = await asyncio.wait_for(
+            loop.run_in_executor(None, _u), timeout=25
+        )
+        return RedirectResponse(url=url)
+    except Exception as e:
+        raise HTTPException(404, str(e))
 
 @app.get("/trending")
 async def trending():
