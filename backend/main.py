@@ -130,31 +130,20 @@ async def track_info(video_id: str):
 
 @app.get("/stream/{video_id}")
 async def stream(video_id: str):
-    def _u():
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "format": "worstaudio/bestaudio",
-            "noplaylist": True,
-            "socket_timeout": 15,
-            "extractor_retries": 1,
-        }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(
-                f"https://youtube.com/watch?v={video_id}", download=False
-            )
-            audio = [f for f in info.get("formats", [])
-                     if f.get("acodec") != "none" and f.get("url")]
-            if audio:
-                best = max(audio, key=lambda x: x.get("abr") or 0)
-                return best["url"]
-            return info["url"]
-    loop = asyncio.get_event_loop()
+    async def _get_url():
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.get(f"https://pipedapi.kavin.rocks/streams/{video_id}")
+            data = r.json()
+            streams = data.get("audioStreams", [])
+            if not streams:
+                raise HTTPException(404, "no stream found")
+            best = max(streams, key=lambda x: x.get("bitrate", 0))
+            return best["url"]
     try:
-        url = await asyncio.wait_for(
-            loop.run_in_executor(None, _u), timeout=25
-        )
+        url = await _get_url()
         return RedirectResponse(url=url)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(404, str(e))
 
