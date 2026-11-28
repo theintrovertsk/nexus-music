@@ -130,15 +130,30 @@ async def track_info(video_id: str):
 
 @app.get("/stream/{video_id}")
 async def stream(video_id: str):
+    INSTANCES = [
+        "https://inv.nadeko.net",
+        "https://invidious.privacydev.net",
+        "https://invidious.fdn.fr",
+    ]
     async def _get_url():
-        async with httpx.AsyncClient(timeout=15) as c:
-            r = await c.get(f"https://pipedapi.kavin.rocks/streams/{video_id}")
-            data = r.json()
-            streams = data.get("audioStreams", [])
-            if not streams:
-                raise HTTPException(404, "no stream found")
-            best = max(streams, key=lambda x: x.get("bitrate", 0))
-            return best["url"]
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as c:
+            for base in INSTANCES:
+                try:
+                    r = await c.get(f"{base}/api/v1/videos/{video_id}")
+                    if r.status_code != 200:
+                        continue
+                    data = r.json()
+                    streams = [f for f in data.get("adaptiveFormats", [])
+                               if f.get("type","").startswith("audio")]
+                    if not streams:
+                        streams = [f for f in data.get("formatStreams", [])]
+                    if streams:
+                        best = max(streams, key=lambda x: int(x.get("bitrate", 0)))
+                        return best["url"]
+                except:
+                    continue
+        raise HTTPException(404, "no stream found")
+
     try:
         url = await _get_url()
         return RedirectResponse(url=url)
