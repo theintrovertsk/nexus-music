@@ -262,7 +262,3 @@ async def room_ws(websocket: WebSocket, code: str):
                 room["host"] = room["members"][0]
             await broadcast(code, {"type":"member_leave","username":username,
                                    "members":room.get("members",[])})
-MAINEOF
-echo "done"
-
-
