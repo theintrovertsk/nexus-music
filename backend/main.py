@@ -5,7 +5,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from pydantic import BaseModel
-import httpx, asyncio, re, random, string, json
+import httpx, asyncio, random, string, json
 from datetime import datetime, timedelta
 from collections import defaultdict
 
@@ -28,6 +28,7 @@ room_sockets: dict = defaultdict(list)
 def hash_pw(pw): return pwd_ctx.hash(pw)
 def verify_pw(pw, h): return pwd_ctx.verify(pw, h)
 def create_token(username):
+    from datetime import timedelta
     exp = datetime.utcnow() + timedelta(hours=72)
     return jwt.encode({"sub": username, "exp": exp}, SECRET_KEY, algorithm=ALGORITHM)
 def decode_token(token):
@@ -52,7 +53,7 @@ def parse_track(t):
         "title": t.get("name", "Unknown"),
         "artist": t.get("artist_name", "Unknown"),
         "duration": int(t.get("duration", 0)),
-        "thumbnail": t.get("image", "").replace("1.200.jpg", "1.500.jpg"),
+        "thumbnail": t.get("image", ""),
         "stream_url": t.get("audio"),
         "source": "jamendo"
     }
@@ -86,16 +87,18 @@ async def search(q: str = Query(..., min_length=1), limit: int = 20):
     async with httpx.AsyncClient(timeout=15) as c:
         try:
             r = await c.get(f"{JAMENDO}/tracks/", params={
-                "client_id": JAMENDO_ID,
-                "format": "json",
-                "limit": limit,
-                "namesearch": q,
-                "include": "musicinfo",
-                "audioformat": "mp32",
-                "imagesize": 500,
+                "client_id": JAMENDO_ID, "format": "json",
+                "limit": limit, "namesearch": q, "imagesize": 500,
             })
             data = r.json()
             results = [parse_track(t) for t in data.get("results", []) if t.get("audio")]
+            if not results:
+                r2 = await c.get(f"{JAMENDO}/tracks/", params={
+                    "client_id": JAMENDO_ID, "format": "json",
+                    "limit": limit, "search": q, "imagesize": 500,
+                })
+                data2 = r2.json()
+                results = [parse_track(t) for t in data2.get("results", []) if t.get("audio")]
             return JSONResponse({"results": results, "query": q})
         except Exception as e:
             raise HTTPException(500, str(e))
@@ -103,56 +106,40 @@ async def search(q: str = Query(..., min_length=1), limit: int = 20):
 @app.get("/track/{track_id}")
 async def track_info(track_id: str):
     async with httpx.AsyncClient(timeout=15) as c:
-        try:
-            r = await c.get(f"{JAMENDO}/tracks/", params={
-                "client_id": JAMENDO_ID,
-                "format": "json",
-                "id": track_id,
-                "audioformat": "mp32",
-                "imagesize": 500,
-            })
-            data = r.json()
-            results = data.get("results", [])
-            if not results: raise HTTPException(404, "not found")
-            return JSONResponse(parse_track(results[0]))
-        except HTTPException: raise
-        except Exception as e:
-            raise HTTPException(404, str(e))
+        r = await c.get(f"{JAMENDO}/tracks/", params={
+            "client_id": JAMENDO_ID, "format": "json", "id": track_id, "imagesize": 500,
+        })
+        results = r.json().get("results", [])
+        if not results: raise HTTPException(404, "not found")
+        return JSONResponse(parse_track(results[0]))
 
 @app.get("/stream/{track_id}")
 async def stream(track_id: str):
     async with httpx.AsyncClient(timeout=15) as c:
-        try:
-            r = await c.get(f"{JAMENDO}/tracks/", params={
-                "client_id": JAMENDO_ID,
-                "format": "json",
-                "id": track_id,
-                "audioformat": "mp32",
-            })
-            data = r.json()
-            results = data.get("results", [])
-            if not results or not results[0].get("audio"):
-                raise HTTPException(404, "no stream")
-            return RedirectResponse(url=results[0]["audio"])
-        except HTTPException: raise
-        except Exception as e:
-            raise HTTPException(404, str(e))
+        r = await c.get(f"{JAMENDO}/tracks/", params={
+            "client_id": JAMENDO_ID, "format": "json", "id": track_id,
+        })
+        results = r.json().get("results", [])
+        if not results or not results[0].get("audio"):
+            raise HTTPException(404, "no stream")
+        return RedirectResponse(url=results[0]["audio"])
 
 @app.get("/trending")
 async def trending():
     async with httpx.AsyncClient(timeout=15) as c:
         try:
             r = await c.get(f"{JAMENDO}/tracks/", params={
-                "client_id": JAMENDO_ID,
-                "format": "json",
-                "limit": 20,
-                "order": "listens_week",
-                "audioformat": "mp32",
-                "imagesize": 500,
-                "include": "musicinfo",
+                "client_id": JAMENDO_ID, "format": "json",
+                "limit": 20, "imagesize": 500,
+                "order": "popularity_month",
             })
             data = r.json()
             results = [parse_track(t) for t in data.get("results", []) if t.get("audio")]
+            if not results:
+                r2 = await c.get(f"{JAMENDO}/tracks/", params={
+                    "client_id": JAMENDO_ID, "format": "json", "limit": 20, "imagesize": 500,
+                })
+                results = [parse_track(t) for t in r2.json().get("results", []) if t.get("audio")]
             return JSONResponse({"results": results})
         except Exception as e:
             raise HTTPException(500, str(e))
@@ -162,29 +149,9 @@ async def related(track_id: str):
     async with httpx.AsyncClient(timeout=15) as c:
         try:
             r = await c.get(f"{JAMENDO}/tracks/", params={
-                "client_id": JAMENDO_ID,
-                "format": "json",
-                "id": track_id,
-                "audioformat": "mp32",
+                "client_id": JAMENDO_ID, "format": "json", "limit": 10, "imagesize": 500,
             })
-            data = r.json()
-            results = data.get("results", [])
-            tag = ""
-            if results and results[0].get("musicinfo"):
-                tags = results[0]["musicinfo"].get("tags", {}).get("genres", [])
-                if tags: tag = tags[0]
-
-            r2 = await c.get(f"{JAMENDO}/tracks/", params={
-                "client_id": JAMENDO_ID,
-                "format": "json",
-                "limit": 10,
-                "tags": tag or "pop",
-                "order": "popularity_total",
-                "audioformat": "mp32",
-                "imagesize": 500,
-            })
-            data2 = r2.json()
-            tracks = [parse_track(t) for t in data2.get("results", [])
+            tracks = [parse_track(t) for t in r.json().get("results", [])
                      if t.get("audio") and str(t.get("id")) != track_id]
             random.shuffle(tracks)
             return JSONResponse({"results": tracks[:8]})
@@ -295,3 +262,7 @@ async def room_ws(websocket: WebSocket, code: str):
                 room["host"] = room["members"][0]
             await broadcast(code, {"type":"member_leave","username":username,
                                    "members":room.get("members",[])})
+MAINEOF
+echo "done"
+
+
