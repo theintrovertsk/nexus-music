@@ -146,9 +146,10 @@ async def trending():
                 "client_id": JAMENDO_ID,
                 "format": "json",
                 "limit": 20,
-                "order": "popularity_total",
+                "order": "listens_week",
                 "audioformat": "mp32",
                 "imagesize": 500,
+                "include": "musicinfo",
             })
             data = r.json()
             results = [parse_track(t) for t in data.get("results", []) if t.get("audio")]
