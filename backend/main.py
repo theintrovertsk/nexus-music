@@ -1,15 +1,16 @@
+cat > ~/Downloads/spotify-clone/backend/main.py << 'MAINEOF'
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, Depends
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import StreamingResponse, JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from pydantic import BaseModel
-import httpx, asyncio, random, string, json
+import yt_dlp, httpx, asyncio, re, random, string, json, os, base64, tempfile
 from datetime import datetime, timedelta
 from collections import defaultdict
 
-app = FastAPI(title="Nexus Music API", version="4.0.0")
+app = FastAPI(title="Nexus Music API", version="5.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -18,17 +19,44 @@ ALGORITHM  = "HS256"
 pwd_ctx    = CryptContext(schemes=["bcrypt"], deprecated="auto")
 bearer     = HTTPBearer(auto_error=False)
 
-JAMENDO_ID = "4deb827a"
-JAMENDO    = "https://api.jamendo.com/v3.0"
-
 users: dict = {}
 rooms: dict = {}
 room_sockets: dict = defaultdict(list)
+_cookies_file = None
+
+def get_cookies_file():
+    global _cookies_file
+    if _cookies_file and os.path.exists(_cookies_file):
+        return _cookies_file
+    cookies_b64 = os.environ.get("YOUTUBE_COOKIES", "")
+    if cookies_b64:
+        try:
+            tmp = tempfile.NamedTemporaryFile(mode="wb", suffix=".txt", delete=False)
+            tmp.write(base64.b64decode(cookies_b64))
+            tmp.close()
+            _cookies_file = tmp.name
+            return _cookies_file
+        except: pass
+    return None
+
+def ydl_opts(extra={}):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 20,
+    }
+    cf = get_cookies_file()
+    if cf: opts["cookiefile"] = cf
+    opts.update(extra)
+    return opts
+
+def sanitize(t): return re.sub(r"[^\w\s\-\.]", "", t).strip()
+def thumb(vid): return f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg"
 
 def hash_pw(pw): return pwd_ctx.hash(pw)
 def verify_pw(pw, h): return pwd_ctx.verify(pw, h)
 def create_token(username):
-    from datetime import timedelta
     exp = datetime.utcnow() + timedelta(hours=72)
     return jwt.encode({"sub": username, "exp": exp}, SECRET_KEY, algorithm=ALGORITHM)
 def decode_token(token):
@@ -46,17 +74,6 @@ def gen_code():
     while True:
         code = "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
         if code not in rooms: return code
-
-def parse_track(t):
-    return {
-        "id": str(t.get("id")),
-        "title": t.get("name", "Unknown"),
-        "artist": t.get("artist_name", "Unknown"),
-        "duration": int(t.get("duration", 0)),
-        "thumbnail": t.get("image", ""),
-        "stream_url": t.get("audio"),
-        "source": "jamendo"
-    }
 
 class AuthBody(BaseModel):
     username: str
@@ -84,82 +101,73 @@ async def me(username: str = Depends(current_user)):
 
 @app.get("/search")
 async def search(q: str = Query(..., min_length=1), limit: int = 20):
-    async with httpx.AsyncClient(timeout=15) as c:
-        try:
-            r = await c.get(f"{JAMENDO}/tracks/", params={
-                "client_id": JAMENDO_ID, "format": "json",
-                "limit": limit, "namesearch": q, "imagesize": 500,
-            })
-            data = r.json()
-            results = [parse_track(t) for t in data.get("results", []) if t.get("audio")]
-            if not results:
-                r2 = await c.get(f"{JAMENDO}/tracks/", params={
-                    "client_id": JAMENDO_ID, "format": "json",
-                    "limit": limit, "search": q, "imagesize": 500,
-                })
-                data2 = r2.json()
-                results = [parse_track(t) for t in data2.get("results", []) if t.get("audio")]
-            return JSONResponse({"results": results, "query": q})
-        except Exception as e:
-            raise HTTPException(500, str(e))
-
-@app.get("/track/{track_id}")
-async def track_info(track_id: str):
-    async with httpx.AsyncClient(timeout=15) as c:
-        r = await c.get(f"{JAMENDO}/tracks/", params={
-            "client_id": JAMENDO_ID, "format": "json", "id": track_id, "imagesize": 500,
-        })
-        results = r.json().get("results", [])
-        if not results: raise HTTPException(404, "not found")
-        return JSONResponse(parse_track(results[0]))
-
-@app.get("/stream/{track_id}")
-async def stream(track_id: str):
-    async with httpx.AsyncClient(timeout=15) as c:
-        r = await c.get(f"{JAMENDO}/tracks/", params={
-            "client_id": JAMENDO_ID, "format": "json", "id": track_id,
-        })
-        results = r.json().get("results", [])
-        if not results or not results[0].get("audio"):
-            raise HTTPException(404, "no stream")
-        return RedirectResponse(url=results[0]["audio"])
+    query = sanitize(q)
+    if not query: raise HTTPException(400, "empty query")
+    def _s():
+        with yt_dlp.YoutubeDL(ydl_opts({"extract_flat": True})) as ydl:
+            r = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+            return [{"id": e.get("id"), "title": e.get("title"),
+                     "artist": e.get("uploader") or e.get("channel") or "Unknown",
+                     "duration": e.get("duration"),
+                     "thumbnail": thumb(e.get("id"))}
+                    for e in r.get("entries", []) if e and e.get("id")]
+    loop = asyncio.get_event_loop()
+    results = await loop.run_in_executor(None, _s)
+    return JSONResponse({"results": results, "query": query})
 
 @app.get("/trending")
 async def trending():
-    async with httpx.AsyncClient(timeout=15) as c:
-        try:
-            r = await c.get(f"{JAMENDO}/tracks/", params={
-                "client_id": JAMENDO_ID, "format": "json",
-                "limit": 20, "imagesize": 500,
-                "order": "popularity_month",
-            })
-            data = r.json()
-            results = [parse_track(t) for t in data.get("results", []) if t.get("audio")]
-            if not results:
-                r2 = await c.get(f"{JAMENDO}/tracks/", params={
-                    "client_id": JAMENDO_ID, "format": "json", "limit": 20, "imagesize": 500,
-                })
-                results = [parse_track(t) for t in r2.json().get("results", []) if t.get("audio")]
-            return JSONResponse({"results": results})
-        except Exception as e:
-            raise HTTPException(500, str(e))
+    def _t():
+        with yt_dlp.YoutubeDL(ydl_opts({"extract_flat": True})) as ydl:
+            r = ydl.extract_info("ytsearch20:top hindi songs 2024", download=False)
+            return [{"id": e.get("id"), "title": e.get("title"),
+                     "artist": e.get("uploader") or "Unknown",
+                     "duration": e.get("duration"),
+                     "thumbnail": thumb(e.get("id"))}
+                    for e in r.get("entries", []) if e and e.get("id")]
+    loop = asyncio.get_event_loop()
+    results = await loop.run_in_executor(None, _t)
+    return JSONResponse({"results": results})
 
-@app.get("/related/{track_id}")
-async def related(track_id: str):
-    async with httpx.AsyncClient(timeout=15) as c:
-        try:
-            r = await c.get(f"{JAMENDO}/tracks/", params={
-                "client_id": JAMENDO_ID, "format": "json", "limit": 10, "imagesize": 500,
-            })
-            tracks = [parse_track(t) for t in r.json().get("results", [])
-                     if t.get("audio") and str(t.get("id")) != track_id]
-            random.shuffle(tracks)
-            return JSONResponse({"results": tracks[:8]})
-        except:
-            return JSONResponse({"results": []})
+@app.get("/related/{video_id}")
+async def related(video_id: str):
+    def _r():
+        with yt_dlp.YoutubeDL(ydl_opts({"extract_flat": True})) as ydl:
+            r = ydl.extract_info(f"ytsearch10:recommended songs", download=False)
+            entries = [e for e in r.get("entries", []) if e and e.get("id") and e.get("id") != video_id]
+            random.shuffle(entries)
+            return [{"id": e.get("id"), "title": e.get("title"),
+                     "artist": e.get("uploader") or "Unknown",
+                     "duration": e.get("duration"),
+                     "thumbnail": thumb(e.get("id"))}
+                    for e in entries[:8]]
+    loop = asyncio.get_event_loop()
+    try:
+        results = await loop.run_in_executor(None, _r)
+        return JSONResponse({"results": results})
+    except:
+        return JSONResponse({"results": []})
+
+@app.get("/stream/{video_id}")
+async def stream(video_id: str):
+    def _u():
+        with yt_dlp.YoutubeDL(ydl_opts({"format": "bestaudio/best"})) as ydl:
+            info = ydl.extract_info(f"https://youtube.com/watch?v={video_id}", download=False)
+            audio = [f for f in info.get("formats", [])
+                     if f.get("acodec") != "none" and f.get("url")]
+            if audio:
+                best = max(audio, key=lambda x: x.get("abr") or 0)
+                return best["url"]
+            return info["url"]
+    loop = asyncio.get_event_loop()
+    try:
+        url = await asyncio.wait_for(loop.run_in_executor(None, _u), timeout=25)
+        return RedirectResponse(url=url)
+    except Exception as e:
+        raise HTTPException(404, str(e))
 
 @app.get("/health")
-async def health(): return {"status": "alive", "version": "4.0.0", "source": "jamendo"}
+async def health(): return {"status": "alive", "version": "5.0.0"}
 
 @app.post("/rooms/create")
 async def create_room(username: str = Depends(current_user)):
@@ -262,3 +270,4 @@ async def room_ws(websocket: WebSocket, code: str):
                 room["host"] = room["members"][0]
             await broadcast(code, {"type":"member_leave","username":username,
                                    "members":room.get("members",[])})
+          
