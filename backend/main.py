@@ -1,5 +1,4 @@
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, Depends, Request
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, Depends
 from fastapi.responses import StreamingResponse, JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -28,24 +27,19 @@ def get_cookies_file():
     global _cookies_file
     if _cookies_file and os.path.exists(_cookies_file):
         return _cookies_file
-    cookies_b64 = os.environ.get("YOUTUBE_COOKIES", "")
-    if cookies_b64:
+    b64 = os.environ.get("YOUTUBE_COOKIES", "")
+    if b64:
         try:
             tmp = tempfile.NamedTemporaryFile(mode="wb", suffix=".txt", delete=False)
-            tmp.write(base64.b64decode(cookies_b64))
+            tmp.write(base64.b64decode(b64))
             tmp.close()
             _cookies_file = tmp.name
             return _cookies_file
         except: pass
     return None
 
-def ydl_opts(extra={}):
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "socket_timeout": 20,
-    }
+def ydl_base(extra={}):
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 20}
     cf = get_cookies_file()
     if cf: opts["cookiefile"] = cf
     opts.update(extra)
@@ -53,17 +47,19 @@ def ydl_opts(extra={}):
 
 def sanitize(t): return re.sub(r"[^\w\s\-\.]", "", t).strip()
 def thumb(vid): return f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg"
-
 def hash_pw(pw): return pwd_ctx.hash(pw)
 def verify_pw(pw, h): return pwd_ctx.verify(pw, h)
+
 def create_token(username):
     exp = datetime.utcnow() + timedelta(hours=72)
     return jwt.encode({"sub": username, "exp": exp}, SECRET_KEY, algorithm=ALGORITHM)
+
 def decode_token(token):
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         return payload.get("sub")
     except: return None
+
 def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer)):
     if not creds: raise HTTPException(401, "not authenticated")
     username = decode_token(creds.credentials)
@@ -104,12 +100,11 @@ async def search(q: str = Query(..., min_length=1), limit: int = 20):
     query = sanitize(q)
     if not query: raise HTTPException(400, "empty query")
     def _s():
-        with yt_dlp.YoutubeDL(ydl_opts({"extract_flat": True})) as ydl:
+        with yt_dlp.YoutubeDL(ydl_base({"extract_flat": True})) as ydl:
             r = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
             return [{"id": e.get("id"), "title": e.get("title"),
                      "artist": e.get("uploader") or e.get("channel") or "Unknown",
-                     "duration": e.get("duration"),
-                     "thumbnail": thumb(e.get("id"))}
+                     "duration": e.get("duration"), "thumbnail": thumb(e.get("id"))}
                     for e in r.get("entries", []) if e and e.get("id")]
     loop = asyncio.get_event_loop()
     results = await loop.run_in_executor(None, _s)
@@ -118,12 +113,11 @@ async def search(q: str = Query(..., min_length=1), limit: int = 20):
 @app.get("/trending")
 async def trending():
     def _t():
-        with yt_dlp.YoutubeDL(ydl_opts({"extract_flat": True})) as ydl:
+        with yt_dlp.YoutubeDL(ydl_base({"extract_flat": True})) as ydl:
             r = ydl.extract_info("ytsearch20:top hindi songs 2024", download=False)
             return [{"id": e.get("id"), "title": e.get("title"),
                      "artist": e.get("uploader") or "Unknown",
-                     "duration": e.get("duration"),
-                     "thumbnail": thumb(e.get("id"))}
+                     "duration": e.get("duration"), "thumbnail": thumb(e.get("id"))}
                     for e in r.get("entries", []) if e and e.get("id")]
     loop = asyncio.get_event_loop()
     results = await loop.run_in_executor(None, _t)
@@ -132,43 +126,41 @@ async def trending():
 @app.get("/related/{video_id}")
 async def related(video_id: str):
     def _r():
-        with yt_dlp.YoutubeDL(ydl_opts({"extract_flat": True})) as ydl:
-            r = ydl.extract_info(f"ytsearch10:recommended songs", download=False)
+        with yt_dlp.YoutubeDL(ydl_base({"extract_flat": True})) as ydl:
+            r = ydl.extract_info("ytsearch10:hindi hits 2024", download=False)
             entries = [e for e in r.get("entries", []) if e and e.get("id") and e.get("id") != video_id]
             random.shuffle(entries)
             return [{"id": e.get("id"), "title": e.get("title"),
                      "artist": e.get("uploader") or "Unknown",
-                     "duration": e.get("duration"),
-                     "thumbnail": thumb(e.get("id"))}
+                     "duration": e.get("duration"), "thumbnail": thumb(e.get("id"))}
                     for e in entries[:8]]
     loop = asyncio.get_event_loop()
     try:
         results = await loop.run_in_executor(None, _r)
         return JSONResponse({"results": results})
-    except:
-        return JSONResponse({"results": []})
+    except: return JSONResponse({"results": []})
 
 @app.get("/stream/{video_id}")
 async def stream(video_id: str, request: Request):
-    # Prefer browser-friendly formats first
-    ydl_opts = {
+    stream_opts = {
         "quiet": True,
         "no_warnings": True,
         "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[acodec=aac]/bestaudio/best",
         "noplaylist": True,
+        "socket_timeout": 20,
     }
+    cf = get_cookies_file()
+    if cf: stream_opts["cookiefile"] = cf
 
     def _extract():
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with yt_dlp.YoutubeDL(stream_opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
             formats = info.get("formats") or []
-            # audio-only with real url
-            audio = [f for f in formats if f.get("acodec") != "none" and f.get("url") and not f.get("vcodec") or f.get("vcodec") == "none"]
+            audio = [f for f in formats if f.get("acodec") != "none" and f.get("url") and f.get("vcodec") == "none"]
             if not audio:
                 audio = [f for f in formats if f.get("url") and f.get("acodec") != "none"]
             if not audio:
                 raise Exception("no audio format found")
-            # prefer m4a / aac / higher abr
             def score(f):
                 ext = (f.get("ext") or "").lower()
                 abr = f.get("abr") or 0
@@ -177,58 +169,41 @@ async def stream(video_id: str, request: Request):
                 if "aac" in (f.get("acodec") or ""): return 700 + abr
                 return abr
             best = max(audio, key=score)
-            return best["url"], best.get("ext") or "m4a", best.get("filesize") or best.get("filesize_approx")
+            return best["url"], best.get("ext") or "m4a"
 
     loop = asyncio.get_event_loop()
     try:
-        stream_url, ext, filesize = await loop.run_in_executor(None, _extract)
+        stream_url, ext = await asyncio.wait_for(
+            loop.run_in_executor(None, _extract), timeout=25
+        )
     except Exception as e:
-        raise HTTPException(404, f"stream extract failed: {e}")
+        raise HTTPException(404, str(e))
 
-    # map content-type
-    if ext in ("m4a", "mp4"):
-        media_type = "audio/mp4"
-    elif ext == "mp3":
-        media_type = "audio/mpeg"
-    elif ext == "webm":
-        media_type = "audio/webm"
-    else:
-        media_type = "audio/mpeg"
+    if ext in ("m4a", "mp4"): media_type = "audio/mp4"
+    elif ext == "mp3": media_type = "audio/mpeg"
+    elif ext == "webm": media_type = "audio/webm"
+    else: media_type = "audio/mpeg"
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    proxy_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Accept": "*/*",
-        "Accept-Language": "en-US,en;q=0.9",
         "Referer": "https://www.youtube.com/",
     }
-
     range_header = request.headers.get("range")
 
     async def gen():
-        async with httpx.AsyncClient(timeout=60, follow_redirects=True, headers=headers) as client:
-            req_headers = dict(headers)
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+            req_headers = dict(proxy_headers)
             if range_header:
                 req_headers["Range"] = range_header
             async with client.stream("GET", stream_url, headers=req_headers) as r:
                 async for chunk in r.aiter_bytes(65536):
                     yield chunk
 
-    response_headers = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "no-cache",
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
-    }
-
-    status_code = 206 if range_header else 200
-
-    # if upstream supports range we still just stream; browser gets what it needs
-    return StreamingResponse(
-        gen(),
-        status_code=status_code,
+    return StreamingResponse(gen(),
+        status_code=206 if range_header else 200,
         media_type=media_type,
-        headers=response_headers,
-    )
+        headers={"Accept-Ranges": "bytes", "Access-Control-Allow-Origin": "*"})
 
 @app.get("/health")
 async def health(): return {"status": "alive", "version": "5.0.0"}
@@ -334,4 +309,3 @@ async def room_ws(websocket: WebSocket, code: str):
                 room["host"] = room["members"][0]
             await broadcast(code, {"type":"member_leave","username":username,
                                    "members":room.get("members",[])})
-          
