@@ -150,8 +150,18 @@ async def related(video_id: str):
 @app.get("/stream/{video_id}")
 async def stream(video_id: str):
     def _u():
-        with yt_dlp.YoutubeDL(ydl_opts({"format": "bestaudio/best"})) as ydl:
-            info = ydl.extract_info(f"https://youtube.com/watch?v={video_id}", download=False)
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "format": "worstaudio/bestaudio",
+            "noplaylist": True,
+            "socket_timeout": 15,
+            "extractor_retries": 1,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(
+                f"https://youtube.com/watch?v={video_id}", download=False
+            )
             audio = [f for f in info.get("formats", [])
                      if f.get("acodec") != "none" and f.get("url")]
             if audio:
@@ -160,7 +170,9 @@ async def stream(video_id: str):
             return info["url"]
     loop = asyncio.get_event_loop()
     try:
-        url = await asyncio.wait_for(loop.run_in_executor(None, _u), timeout=25)
+        url = await asyncio.wait_for(
+            loop.run_in_executor(None, _u), timeout=25
+        )
         return RedirectResponse(url=url)
     except Exception as e:
         raise HTTPException(404, str(e))
