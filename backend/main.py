@@ -148,34 +148,86 @@ async def related(video_id: str):
         return JSONResponse({"results": []})
 
 @app.get("/stream/{video_id}")
-async def stream(video_id: str):
-    def _u():
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "format": "worstaudio/bestaudio",
-            "noplaylist": True,
-            "socket_timeout": 15,
-            "extractor_retries": 1,
-        }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(
-                f"https://youtube.com/watch?v={video_id}", download=False
-            )
-            audio = [f for f in info.get("formats", [])
-                     if f.get("acodec") != "none" and f.get("url")]
-            if audio:
-                best = max(audio, key=lambda x: x.get("abr") or 0)
-                return best["url"]
-            return info["url"]
+async def stream(video_id: str, request: Request):
+    # Prefer browser-friendly formats first
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[acodec=aac]/bestaudio/best",
+        "noplaylist": True,
+    }
+
+    def _extract():
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+            formats = info.get("formats") or []
+            # audio-only with real url
+            audio = [f for f in formats if f.get("acodec") != "none" and f.get("url") and not f.get("vcodec") or f.get("vcodec") == "none"]
+            if not audio:
+                audio = [f for f in formats if f.get("url") and f.get("acodec") != "none"]
+            if not audio:
+                raise Exception("no audio format found")
+            # prefer m4a / aac / higher abr
+            def score(f):
+                ext = (f.get("ext") or "").lower()
+                abr = f.get("abr") or 0
+                if ext in ("m4a", "mp4"): return 1000 + abr
+                if ext == "mp3": return 800 + abr
+                if "aac" in (f.get("acodec") or ""): return 700 + abr
+                return abr
+            best = max(audio, key=score)
+            return best["url"], best.get("ext") or "m4a", best.get("filesize") or best.get("filesize_approx")
+
     loop = asyncio.get_event_loop()
     try:
-        url = await asyncio.wait_for(
-            loop.run_in_executor(None, _u), timeout=25
-        )
-        return RedirectResponse(url=url)
+        stream_url, ext, filesize = await loop.run_in_executor(None, _extract)
     except Exception as e:
-        raise HTTPException(404, str(e))
+        raise HTTPException(404, f"stream extract failed: {e}")
+
+    # map content-type
+    if ext in ("m4a", "mp4"):
+        media_type = "audio/mp4"
+    elif ext == "mp3":
+        media_type = "audio/mpeg"
+    elif ext == "webm":
+        media_type = "audio/webm"
+    else:
+        media_type = "audio/mpeg"
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.youtube.com/",
+    }
+
+    range_header = request.headers.get("range")
+
+    async def gen():
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True, headers=headers) as client:
+            req_headers = dict(headers)
+            if range_header:
+                req_headers["Range"] = range_header
+            async with client.stream("GET", stream_url, headers=req_headers) as r:
+                async for chunk in r.aiter_bytes(65536):
+                    yield chunk
+
+    response_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-cache",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+    }
+
+    status_code = 206 if range_header else 200
+
+    # if upstream supports range we still just stream; browser gets what it needs
+    return StreamingResponse(
+        gen(),
+        status_code=status_code,
+        media_type=media_type,
+        headers=response_headers,
+    )
 
 @app.get("/health")
 async def health(): return {"status": "alive", "version": "5.0.0"}
