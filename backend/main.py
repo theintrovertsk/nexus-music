@@ -1,4 +1,3 @@
-cat > ~/Downloads/spotify-clone/backend/main.py << 'MAINEOF'
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, Depends
 from fastapi.responses import StreamingResponse, JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
